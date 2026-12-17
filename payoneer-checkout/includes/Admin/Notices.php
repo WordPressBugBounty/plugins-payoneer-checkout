@@ -36,6 +36,7 @@ final class Notices {
 
 		add_action( 'admin_notices', array( $this, 'maybe_add_setup_notice' ), 1 );
 		add_action( 'admin_notices', array( $this, 'maybe_add_not_connected_notice' ), 1 );
+		add_action( 'admin_notices', array( $this, 'maybe_add_auth_rejected_notice' ), 1 );
 		add_action( 'admin_notices', array( $this, 'maybe_add_no_store_selected_notice' ), 1 );
 		add_action( 'admin_notices', array( $this, 'maybe_add_https_required_notice' ), 1 );
 		add_action( 'admin_notices', array( $this, 'maybe_add_failed_refund_notice' ), 1 );
@@ -100,7 +101,7 @@ final class Notices {
 			return;
 		}
 
-		if ( $this->plugin->is_merchant_connected() ) {
+		if ( $this->plugin->is_merchant_connected() || $this->plugin->is_auth_rejected() ) {
 			return;
 		}
 
@@ -124,6 +125,18 @@ final class Notices {
 		}
 
 		$this->add_message( $message, 'warning' );
+	}
+
+
+	/**
+	 * Warn when the stored credentials are rejected.
+	 */
+	public function maybe_add_auth_rejected_notice() {
+		if ( ! current_user_can( 'manage_woocommerce' ) || ! $this->plugin->is_auth_rejected() ) {
+			return;
+		}
+
+		$this->add_message( esc_html__( 'Payoneer rejected the stored API credentials. Re-validate them in the Payoneer Checkout settings.', 'payoneer-checkout' ), 'error' );
 	}
 
 

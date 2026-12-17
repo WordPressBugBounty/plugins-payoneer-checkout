@@ -184,6 +184,8 @@ final class Metabox {
 			'network'       => sanitize_text_field( $body['network'] ?? '' ),
 			'shortId'       => sanitize_text_field( $body['identification']['shortId'] ?? '' ),
 			'resultInfo'    => sanitize_text_field( $body['resultInfo'] ?? '' ),
+			'amount'        => sanitize_text_field( $body['payment']['amount'] ?? '' ),
+			'currency'      => sanitize_text_field( $body['payment']['currency'] ?? '' ),
 		);
 
 		$gateway = $this->plugin->gateway();

@@ -68,7 +68,7 @@ final class WebhookHandler {
 	 * @return WP_REST_Response
 	 */
 	public function handle_notification( $request ) {
-		$data = $request->get_json_params();
+		$data = $request->get_params();
 
 		$notification_id = sanitize_text_field( $data['notificationId'] ?? '' );
 		$entity          = sanitize_text_field( $data['entity'] ?? '' );
@@ -78,6 +78,22 @@ final class WebhookHandler {
 				sprintf( 'Legacy webhook for notificationId %s', $notification_id ),
 				'info'
 			);
+		}
+
+		$token_header = sanitize_text_field( $request->get_header( 'List-Security-Token' ) ?? '' );
+
+		if ( '' === $token_header ) {
+			Plugin::instance()->logger()->log(
+				sprintf(
+					'Webhook without security token ignored [entity=%s, statusCode=%s, longId=%s, reference=%s]',
+					$entity,
+					sanitize_text_field( $data['statusCode'] ?? '' ),
+					sanitize_text_field( $data['longId'] ?? '' ),
+					sanitize_text_field( $data['reference'] ?? '' )
+				),
+				'charged' === ( $data['statusCode'] ?? '' ) ? 'error' : 'debug'
+			);
+			return new WP_REST_Response( array( 'status' => 'ignored' ), 200 );
 		}
 
 		$order = $this->get_order( $data, $request );
@@ -100,9 +116,7 @@ final class WebhookHandler {
 			return new WP_REST_Response( array( 'status' => 'security_header_missing' ), 410 );
 		}
 
-		$token_header = sanitize_text_field( $request->get_header( 'List-Security-Token' ) ?? '' );
-
-		if ( empty( $token_header ) || ! hash_equals( $expected_token, $token_header ) ) {
+		if ( ! hash_equals( $expected_token, $token_header ) ) {
 			Plugin::instance()->logger()->log(
 				sprintf( 'Webhook auth failed for order #%s (token mismatch)', $order->get_order_number() ),
 				'error'
@@ -116,7 +130,7 @@ final class WebhookHandler {
 			return new WP_REST_Response( array( 'status' => 'already_processed' ), 200 );
 		}
 
-		set_transient( $dedup_key, '1', 10 * MINUTE_IN_SECONDS );
+		set_transient( $dedup_key, '1', MINUTE_IN_SECONDS );
 
 		if ( 'payment' !== $entity ) {
 			return new WP_REST_Response( array( 'status' => 'ok' ), 200 );
@@ -149,7 +163,7 @@ final class WebhookHandler {
 			$gateway->apply_payment_to_order( $order, $data );
 			$this->save_processed_notification_id( $order, $notification_id );
 			$order->save();
-		} catch ( \Exception $e ) {
+		} catch ( \Throwable $e ) {
 			Plugin::instance()->logger()->log(
 				sprintf( 'Webhook processing failed for order #%s: %s', $order->get_order_number(), $e->getMessage() ),
 				'error'
@@ -268,29 +282,28 @@ final class WebhookHandler {
 	 * @return \WC_Order|null
 	 */
 	private function get_order( $data, $request ) {
-		$order = $this->get_order_by_meta_lookup( $data );
-		if ( $order ) {
-			return $order;
-		}
-
-		return $this->get_order_by_reference( $data, $request );
-	}
-
-
-	/**
-	 * Resolve the order via the Payoneer-Order-ID header or the order number.
-	 *
-	 * @param array           $data    Webhook payload.
-	 * @param WP_REST_Request $request Incoming request.
-	 *
-	 * @return \WC_Order|null
-	 */
-	private function get_order_by_reference( $data, $request ) {
 		$order = wc_get_order( absint( $request->get_header( 'Payoneer-Order-ID' ) ) );
 		if ( $order instanceof \WC_Order ) {
 			return $order;
 		}
 
+		$order = $this->get_order_by_meta_lookup( $data );
+		if ( $order ) {
+			return $order;
+		}
+
+		return $this->get_order_by_reference( $data );
+	}
+
+
+	/**
+	 * Resolve the order via the order number.
+	 *
+	 * @param array $data Webhook payload.
+	 *
+	 * @return \WC_Order|null
+	 */
+	private function get_order_by_reference( $data ) {
 		$reference = sanitize_text_field( $data['payment']['reference'] ?? ( $data['reference'] ?? '' ) );
 		if ( '' === $reference ) {
 			return null;

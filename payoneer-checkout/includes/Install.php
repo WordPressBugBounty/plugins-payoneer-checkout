@@ -304,7 +304,6 @@ final class Install {
 				}
 
 				if ( '' !== $selected ) {
-					$plugin->settings()->fetch_networks( $is_test );
 					$plugin->refresh_networks_by_division( $is_test );
 				}
 			}

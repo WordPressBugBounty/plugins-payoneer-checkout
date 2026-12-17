@@ -2,9 +2,9 @@
 Contributors: payoneercheckout, saucal
 Tags: payment, woocommerce, checkout
 Requires at least: 6.5
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 4.0.1
+Stable tag: 4.0.2
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
 
@@ -58,6 +58,12 @@ Our global banking and payment networks stretch around the world so we can suppo
 == Screenshots ==
 
 == Changelog ==
+
+= [4.0.2] - 2026-12-17 =
+* Fixed:
+    * Various bug fixes and improvements.
+    * A charge whose amount differs from the order total now adds an order note.
+    * Order-pay reuses the order's payment session after a failed attempt.
 
 = [4.0.1] - 2026-11-16 =
 * Fixed:

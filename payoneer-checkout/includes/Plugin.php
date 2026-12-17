@@ -354,7 +354,56 @@ final class Plugin {
 	 * @return bool
 	 */
 	public function is_merchant_connected() {
-		return $this->is_enabled() && $this->get_validated_credentials();
+		return $this->is_enabled() && $this->get_validated_credentials() && ! $this->is_auth_rejected();
+	}
+
+
+	/**
+	 * Get the auth rejected cache key.
+	 *
+	 * @param bool|null $is_test Mode to name, or null for the active mode.
+	 *
+	 * @return string
+	 */
+	private function auth_rejected_cache_key( $is_test = null ) {
+		$is_test = null === $is_test ? $this->is_test_mode() : $is_test;
+
+		return 'payoneer_checkout_auth_rejected_' . ( $is_test ? 'test' : 'live' );
+	}
+
+
+	/**
+	 * Whether the stored credentials are rejected.
+	 *
+	 * @return bool
+	 */
+	public function is_auth_rejected() {
+		return false !== get_transient( $this->auth_rejected_cache_key() );
+	}
+
+
+	/**
+	 * Cache auth rejected response.
+	 *
+	 * @param array $response API result array.
+	 */
+	public function cache_auth_rejected( $response ) {
+		if ( 401 !== (int) ( $response['code'] ?? 0 ) ) {
+			return;
+		}
+
+		set_transient( $this->auth_rejected_cache_key(), 1, 10 * MINUTE_IN_SECONDS );
+		$this->logger()->log( 'Payoneer rejected the stored API credentials (HTTP ' . (int) $response['code'] . ').', 'error' );
+	}
+
+
+	/**
+	 * Clear the cached auth rejection.
+	 *
+	 * @param bool $is_test Mode that was validated.
+	 */
+	public function clear_auth_rejected( $is_test ) {
+		delete_transient( $this->auth_rejected_cache_key( $is_test ) );
 	}
 
 
@@ -632,6 +681,22 @@ final class Plugin {
 
 
 	/**
+	 * Get the hash of the config a LIST is created from.
+	 *
+	 * @return string
+	 */
+	public function get_list_config_hash() {
+		$is_test  = $this->is_test_mode();
+		$networks = $this->get_enabled_networks( $is_test );
+		sort( $networks );
+
+		$hash = md5( ( $is_test ? 'test' : 'live' ) . '|' . $this->get_selected_division() . '|' . implode( ',', $networks ) );
+
+		return (string) apply_filters( 'payoneer_checkout_list_config_hash', $hash );
+	}
+
+
+	/**
 	 * Get the network codes the merchant explicitly disabled.
 	 *
 	 * @param bool $test Whether to get test disabled networks.
@@ -807,13 +872,17 @@ final class Plugin {
 			return;
 		}
 
-		if ( ! $this->is_embedded_integration() ) {
+		if ( ! $this->is_embedded_integration() || $this->is_auth_rejected() ) {
+			return;
+		}
+
+		if ( ! (float) WC()->cart->get_total( 'edit' ) ) {
 			return;
 		}
 
 		$long_id = Utils::get_session_key( 'list_long_id' );
 		if ( empty( $long_id ) ) {
-			if ( Utils::is_checkout_page() ) {
+			if ( Utils::is_checkout_page() && ! Utils::get_current_order() ) {
 				WC_Payoneer_Gateway::create_list_session();
 			}
 			return;
@@ -826,9 +895,20 @@ final class Plugin {
 			return;
 		}
 
+		$order = Utils::get_current_pending_order();
+		if ( $order && $long_id === $order->get_meta( '_payoneer-long-id', true ) ) {
+			return;
+		}
+
 		$transaction_id = Utils::get_session_key( 'list_transaction_id' );
 		$payload        = PayloadHelper::build_update_payload_from_cart( $transaction_id );
 		$response       = $this->api()->update_list( $long_id, $payload );
+
+		if ( $response['success'] && self::is_list_aborted( $response['body'] ) ) {
+			$this->reset_session();
+			WC()->session->set( 'refresh_totals', true );
+			return;
+		}
 
 		if ( ! $response['success'] ) {
 			$interaction_code = $response['body']['interaction']['code'] ?? '';
@@ -863,6 +943,24 @@ final class Plugin {
 
 
 	/**
+	 * Whether the LIST is aborted.
+	 *
+	 * @param mixed $body Decoded LIST response body.
+	 *
+	 * @return bool
+	 */
+	public static function is_list_aborted( $body ) {
+		if ( ! is_array( $body ) ) {
+			return false;
+		}
+
+		$code = $body['interaction']['code'] ?? '';
+
+		return 'ABORT' === ( $code ) || in_array( $code, array( 'aborted', 'rejected' ), true );
+	}
+
+
+	/**
 	 * Prime the LIST session for the block checkout, before WC Blocks serializes its preloaded payment methods.
 	 *
 	 * @return void
@@ -876,7 +974,7 @@ final class Plugin {
 			return;
 		}
 
-		if ( is_order_received_page() ) {
+		if ( is_order_received_page() || Utils::get_current_order() ) {
 			return;
 		}
 
@@ -1146,6 +1244,13 @@ final class Plugin {
 			return;
 		}
 
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		$order_key = isset( $_GET['key'] ) && is_string( $_GET['key'] ) ? wc_clean( wp_unslash( $_GET['key'] ) ) : '';
+
+		if ( ! $order->key_is_valid( $order_key ) ) {
+			return;
+		}
+
 		$this->process_hosted_return_interaction( $order );
 
 		if ( $is_received ) {
@@ -1164,13 +1269,15 @@ final class Plugin {
 			return;
 		}
 
-		$order_id = (int) get_query_var( 'order-pay' );
-		if ( ! $order_id ) {
+		$order = Utils::get_current_order();
+		if ( ! $order instanceof \WC_Order || ! $order->needs_payment() ) {
 			return;
 		}
 
-		$order = wc_get_order( $order_id );
-		if ( ! $order instanceof \WC_Order || ! $order->needs_payment() ) {
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		$order_key = isset( $_GET['key'] ) && is_string( $_GET['key'] ) ? wc_clean( wp_unslash( $_GET['key'] ) ) : '';
+
+		if ( ! $order->key_is_valid( $order_key ) ) {
 			return;
 		}
 
@@ -1183,6 +1290,7 @@ final class Plugin {
 
 		if ( ! empty( $order_long_id ) ) {
 			if ( OrderHelper::is_awaiting_webhook( $order ) ) {
+				$this->prime_order_list_session( $order, $order_long_id );
 				return;
 			}
 
@@ -1199,6 +1307,13 @@ final class Plugin {
 				return;
 			}
 
+			$hash = (string) $order->get_meta( '_payoneer_list_config_hash', true );
+			if ( $this->get_list_config_hash() !== $hash ) {
+				$order_long_id = '';
+			}
+		}
+
+		if ( ! empty( $order_long_id ) ) {
 			if ( WC_Payoneer_Gateway::is_list_valid() && $order_long_id === Utils::get_session_key( 'list_long_id' ) ) {
 				return;
 			}
@@ -1257,7 +1372,7 @@ final class Plugin {
 	 * @param \WC_Order $order The order being returned to.
 	 */
 	private function process_hosted_return_interaction( $order ) {
-		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Read-only customer-return handler; no state mutation depends on these query args.
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended
 		$interaction_code = isset( $_GET['interactionCode'] ) ? sanitize_text_field( wp_unslash( $_GET['interactionCode'] ) ) : '';
 
 		if ( empty( $interaction_code ) ) {
@@ -1657,6 +1772,7 @@ final class Plugin {
 		$cached    = get_transient( $cache_key );
 
 		if ( false !== $cached ) {
+			$this->clear_auth_rejected( $is_test_mode );
 			$this->logger()->log( 'AJAX credential validation served from cache' );
 			wp_send_json_success( $cached );
 		}
@@ -1670,7 +1786,7 @@ final class Plugin {
 			$api_token,
 			$is_test_mode,
 			function () use ( $api ) {
-				$response = $api->request( 'meta/divisions' );
+				$response = $api->request( 'meta/divisions', 'GET', array(), true );
 
 				if ( ! $response['success'] || empty( $response['body'] ) ) {
 					return array( 'error' => $response['error'] ?? 'Unknown' );
@@ -1711,6 +1827,7 @@ final class Plugin {
 		set_transient( $cache_key, $result, 5 * MINUTE_IN_SECONDS );
 		set_transient( $cache_key . '_networks', $networks_by_division, 5 * MINUTE_IN_SECONDS );
 
+		$this->clear_auth_rejected( $is_test_mode );
 		$this->logger()->log( 'Credentials validation succeeded (' . count( $divisions ) . ' divisions)' );
 
 		wp_send_json_success( $result );
@@ -1830,11 +1947,6 @@ final class Plugin {
 			return;
 		}
 
-		$store_key = ( $is_test ? 'sandbox_' : '' ) . 'merchant_code';
-		if ( $this->get_gateway_setting( $store_key ) ) {
-			$this->settings()->fetch_networks( $is_test );
-		}
-
 		$this->refresh_networks_by_division( $is_test );
 
 		set_transient( $transient, 1, HOUR_IN_SECONDS );
@@ -1862,8 +1974,12 @@ final class Plugin {
 			$username,
 			$token,
 			$is_test,
-			function () use ( $divisions ) {
-				return $this->build_networks_map_for_divisions( $divisions );
+			function () use ( $divisions, $is_test ) {
+				$responses = array();
+				$map       = $this->build_networks_map_for_divisions( $divisions, $responses );
+				$selected  = (string) $this->get_gateway_setting( ( $is_test ? 'sandbox_' : '' ) . 'store_code' );
+				$this->settings()->fetch_networks( $is_test, $responses[ $selected ] ?? null );
+				return $map;
 			}
 		);
 
@@ -1877,10 +1993,11 @@ final class Plugin {
 	 * Build a `division => networks[]` map by hitting the per-division networks endpoint.
 	 *
 	 * @param array $divisions Division entries with `name`/`displayName` keys.
+	 * @param array $responses Raw networks responses keyed by division, filled by reference.
 	 *
 	 * @return array<string,array>
 	 */
-	private function build_networks_map_for_divisions( array $divisions ) {
+	private function build_networks_map_for_divisions( array $divisions, &$responses = array() ) {
 		$map = array();
 
 		foreach ( $divisions as $division ) {
@@ -1892,7 +2009,8 @@ final class Plugin {
 				continue;
 			}
 
-			$response = $this->api()->request( 'meta/divisions/' . $name . '/networks' );
+			$response           = $this->api()->request( 'meta/divisions/' . $name . '/networks', 'GET' );
+			$responses[ $name ] = $response;
 
 			$networks = array();
 			if ( $response['success'] && ! empty( $response['body'] ) && is_array( $response['body'] ) ) {

@@ -61,16 +61,16 @@ final class API {
 	/**
 	 * Send an HTTP request to the Payoneer API.
 	 *
-	 * @param string $endpoint Relative API endpoint path.
-	 * @param string $method   HTTP method.
-	 * @param array  $payload  Request body data.
+	 * @param string $endpoint        Relative API endpoint path.
+	 * @param string $method          HTTP method.
+	 * @param array  $payload         Request body data.
+	 * @param bool   $should_throttle Whether to throttle auth rejected responses.
 	 *
 	 * @return array{success: bool, body?: array, error?: string, http_response?: array}
 	 */
-	public function request( $endpoint, $method = 'GET', $payload = array() ) {
-		$logger = $this->plugin->logger();
-		$url    = trailingslashit( $this->get_base_url() ) . ltrim( $endpoint, '/' );
-		$args   = array(
+	public function request( $endpoint, $method = 'GET', $payload = array(), $should_throttle = false ) {
+		$url  = trailingslashit( $this->get_base_url() ) . ltrim( $endpoint, '/' );
+		$args = array(
 			'method'  => $method,
 			'headers' => $this->get_headers(),
 			/**
@@ -82,6 +82,58 @@ final class API {
 			'body'    => apply_filters( 'payoneer_checkout_request_body', self::maybe_json_encode( $payload ), $endpoint ),
 			'timeout' => 60,
 		);
+
+		if ( $should_throttle ) {
+			return $this->maybe_throttle_auth_rejected( $url, $args );
+		}
+
+		$result = $this->send( $url, $args );
+
+		if ( 0 === strpos( $endpoint, 'lists' ) ) {
+			$this->plugin->cache_auth_rejected( $result );
+		}
+
+		return $result;
+	}
+
+
+	/**
+	 * Maybe reply cached auth rejection for the same credentials.
+	 *
+	 * @param string $url  Request URL.
+	 * @param array  $args Request arguments.
+	 *
+	 * @return array
+	 */
+	private function maybe_throttle_auth_rejected( $url, $args ) {
+		$cache_key = 'payoneer_checkout_rejected_' . md5( $url . ( $args['headers']['Authorization'] ?? '' ) );
+		$cached    = get_transient( $cache_key );
+
+		if ( false !== $cached ) {
+			$this->plugin->logger()->log( 'Rejected credentials served from cache' );
+			return $cached;
+		}
+
+		$result = $this->send( $url, $args );
+
+		if ( in_array( (int) ( $result['code'] ?? 0 ), array( 401, 403 ), true ) ) {
+			set_transient( $cache_key, $result, 10 * MINUTE_IN_SECONDS );
+		}
+
+		return $result;
+	}
+
+
+	/**
+	 * Send the HTTP request and process the response.
+	 *
+	 * @param string $url  Request URL.
+	 * @param array  $args Request arguments.
+	 *
+	 * @return array
+	 */
+	private function send( $url, $args ) {
+		$logger = $this->plugin->logger();
 
 		$logger->log_request( $url, $args );
 

@@ -58,6 +58,17 @@ final class Utils {
 
 
 	/**
+	 * Get the longId the checkout tab has mounted.
+	 *
+	 * @return string
+	 */
+	public static function request_long_id() {
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing
+		return isset( $_POST['payoneer_long_id'] ) ? sanitize_text_field( wp_unslash( $_POST['payoneer_long_id'] ) ) : '';
+	}
+
+
+	/**
 	 * Generate unique token identifier for the checkout attempt.
 	 *
 	 * @return string
@@ -329,6 +340,17 @@ final class Utils {
 		// phpcs:enable WordPress.Security.NonceVerification.Recommended
 
 		return 'wc-settings' === $page && 'checkout' === $tab && Gateways\WC_Payoneer_Gateway::ID === $section;
+	}
+
+
+	/**
+	 * Whether the checkout requested the hosted payment fallback.
+	 *
+	 * @return bool
+	 */
+	public static function is_hosted_fallback_requested() {
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing
+		return '1' === wc_clean( wp_unslash( $_POST['payoneer_use_hosted'] ?? '' ) );
 	}
 
 

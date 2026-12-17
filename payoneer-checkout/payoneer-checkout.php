@@ -3,7 +3,7 @@
  * Plugin Name: Payoneer Checkout
  * Plugin URI:  https://wordpress.org/plugins/payoneer-checkout
  * Description: Payoneer Checkout for WooCommerce
- * Version:     4.0.1
+ * Version:     4.0.2
  * Author:      Payoneer
  * Author URI:  https://www.payoneer.com/
  * Requires Plugins: woocommerce
@@ -12,10 +12,10 @@
  * Text Domain: payoneer-checkout
  * Domain Path: /i18n/languages
  * Requires at least: 6.5
- * Tested up to: 7.1
+ * Tested up to: 7.2
  * WC requires at least: 8.6
- * WC tested up to: 11.2
- * Requires PHP: 7.4
+ * WC tested up to: 11.3
+ * Requires PHP: 8.1
  */
 
 namespace PayoneerCheckout;
@@ -26,7 +26,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 // Define constants.
-const VERSION     = '4.0.1';
+const VERSION     = '4.0.2';
 const PLUGIN_FILE = __FILE__;
 
 

@@ -79,7 +79,8 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 			array( $this, 'process_admin_options' )
 		);
 
-		add_action( 'woocommerce_order_refunded', array( $this, 'on_order_refunded' ), 10, 2 );
+		add_action( 'woocommerce_order_partially_refunded', array( $this, 'on_order_refunded' ), 0, 2 );
+		add_action( 'woocommerce_order_fully_refunded', array( $this, 'on_order_refunded' ), 0, 2 );
 		add_filter( 'woocommerce_gateway_title', array( $this, 'maybe_use_order_payment_method_title' ), 10, 2 );
 	}
 
@@ -343,10 +344,11 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 			$this->plugin->update_validated_credentials( false, ! $is_test_mode );
 		}
 
-		$response = $this->plugin->api()->get_divisions();
+		$response = empty( $active_code ) || empty( $active_token ) ? array( 'success' => false ) : $this->plugin->api()->get_divisions();
 
 		if ( $response['success'] && ! empty( $response['body'] ) ) {
 			$this->plugin->update_validated_credentials( true, $is_test_mode );
+			$this->plugin->clear_auth_rejected( $is_test_mode );
 
 			$divisions = $response['body']['divisions'] ?? $response['body'] ?? array();
 			if ( ! is_array( $divisions ) ) {
@@ -448,7 +450,7 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 	 * @return string
 	 */
 	public static function get_list_id() {
-		if ( self::is_list_valid() ) {
+		if ( self::is_list_valid() && ! self::is_list_owned() ) {
 			return Utils::get_session_key( 'list_long_id' );
 		}
 
@@ -465,6 +467,23 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 
 
 	/**
+	 * Whether the session LIST is owned by an order other than this cart checkout's order.
+	 *
+	 * @return bool
+	 */
+	private static function is_list_owned() {
+		$owner_id = (int) Utils::get_session_key( 'list_pending_order_id' );
+		if ( ! $owner_id || Utils::get_current_order() || in_array( $owner_id, array( (int) WC()->session->get( 'order_awaiting_payment' ), (int) WC()->session->get( 'store_api_draft_order' ) ), true ) ) {
+			return false;
+		}
+
+		$owner = wc_get_order( $owner_id );
+
+		return $owner && $owner->get_meta( '_payoneer-long-id', true ) === Utils::get_session_key( 'list_long_id' );
+	}
+
+
+	/**
 	 * Create a new LIST session and store it in the WC session.
 	 *
 	 * @param \WC_Order|null $order         Optional order for pay-for-order context.
@@ -475,6 +494,10 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 	public static function create_list_session( $order = null, $save_to_order = false ) {
 		$plugin = Plugin::instance();
 
+		if ( ! $plugin->is_merchant_connected() ) {
+			return '';
+		}
+
 		if ( null === $order ) {
 			$order = Utils::get_current_order();
 		}
@@ -483,6 +506,9 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 		if ( $order ) {
 			$payload = PayloadHelper::build_list_payload_from_order( $order, 'EMBEDDED' );
 		} else {
+			if ( WC()->cart && ! (float) WC()->cart->get_total( 'edit' ) ) {
+				return '';
+			}
 			$payload = PayloadHelper::build_list_payload();
 		}
 
@@ -494,6 +520,11 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 
 		if ( ! $response['success'] ) {
 			$plugin->logger()->log( 'LIST creation failed: ' . ( $response['error'] ?? 'Unknown' ), 'error' );
+			return '';
+		}
+
+		if ( Plugin::is_list_aborted( $response['body'] ) ) {
+			$plugin->logger()->log( 'LIST creation aborted by Payoneer: ' . ( $response['body']['interaction']['reason'] ?? 'Unknown' ), 'error' );
 			return '';
 		}
 
@@ -522,8 +553,12 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 		);
 
 		if ( $save_to_order && $order ) {
+			Utils::set_session_key( 'list_pending_order_id', $order->get_id() );
+			$order->set_transaction_id( $transaction_id );
+			$order->update_meta_data( '_payoneer_payment_transaction_id', $transaction_id );
 			$order->update_meta_data( '_payoneer-long-id', $long_id );
-			$order->save_meta_data();
+			$order->update_meta_data( '_payoneer_list_config_hash', $plugin->get_list_config_hash() );
+			$order->save();
 		}
 
 		return $long_id;
@@ -533,16 +568,15 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 	/**
 	 * Process the payment for a given order.
 	 *
-	 * @param int $order_id WooCommerce order ID.
+	 * @param int    $order_id     WooCommerce order ID.
+	 * @param string $network_code Network code (empty for the main gateway).
 	 *
 	 * @return array
 	 */
-	public function process_payment( $order_id ) {
+	public function process_payment( $order_id, $network_code = '' ) {
 		$order = wc_get_order( $order_id );
 
-		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- WooCommerce verifies the woocommerce-process-checkout nonce before dispatching process_payment().
-		$fallback_to_hosted = wc_clean( wp_unslash( $_POST['payoneer_use_hosted'] ?? '' ) );
-		$is_hosted          = $this->plugin->is_hosted_integration() || '1' === $fallback_to_hosted;
+		$is_hosted = $this->plugin->is_hosted_integration() || Utils::is_hosted_fallback_requested();
 
 		if ( ! empty( $order->get_meta( '_payoneer-long-id', true ) ) ) {
 			$retry_result = $this->resolve_existing_list( $order, $is_hosted );
@@ -563,7 +597,7 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 			return $this->process_hosted_payment( $order );
 		}
 
-		return $this->process_embedded_payment( $order );
+		return $this->process_network_embedded_payment( $order, $network_code );
 	}
 
 
@@ -610,6 +644,8 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 					'statusCode'    => 'charged',
 					'reasonCode'    => 'debited',
 					'transactionId' => sanitize_text_field( (string) ( $identification['transactionId'] ?? '' ) ),
+					'amount'        => sanitize_text_field( $body['payment']['amount'] ?? '' ),
+					'currency'      => sanitize_text_field( $body['payment']['currency'] ?? '' ),
 				)
 			);
 
@@ -654,6 +690,12 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 				);
 			}
 
+			if ( 'listed' === $status_code ) {
+				OrderHelper::unlock_order_payment( $order );
+
+				return null;
+			}
+
 			Plugin::instance()->logger()->log(
 				sprintf(
 					'Refusing parallel hosted payment for order #%s: LIST %s is in non-terminal state "%s" with no resumable redirect URL.',
@@ -678,12 +720,12 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 			return null;
 		}
 
-		if ( ! OrderHelper::is_order_payment_locked( $order ) ) {
+		if ( ! OrderHelper::is_order_payment_locked( $order ) && time() >= (int) $order->get_meta( '_payoneer_list_expires_at', true ) ) {
 			OrderHelper::unlock_order_payment( $order );
 
 			Plugin::instance()->logger()->log(
 				sprintf(
-					'Allowing retry on LIST %s for order #%s after payment lock expired (state: %s).',
+					'Allowing retry on LIST %s for order #%s after payment lock and LIST expiry passed (state: %s).',
 					$existing_long_id,
 					$order->get_order_number(),
 					$status_code
@@ -756,10 +798,8 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 				throw new \Exception( __( 'Cannot process refund: missing charge reference. The payment may not have been confirmed yet.', 'payoneer-checkout' ) );
 			}
 
-			foreach ( $order->get_refunds() as $existing_refund ) {
-				if ( $existing_refund->get_meta( '_payoneer_awaiting_refund_confirmation', true ) ) {
-					throw new \Exception( __( 'A previous refund is still awaiting confirmation from Payoneer. Please wait for it to be confirmed before issuing another refund.', 'payoneer-checkout' ) );
-				}
+			if ( self::has_refund_lock( $order ) ) {
+				throw new \Exception( __( 'A previous refund is still awaiting confirmation from Payoneer. Please wait for it to be confirmed before issuing another refund.', 'payoneer-checkout' ) );
 			}
 
 			if ( ! $amount || $amount <= 0 ) {
@@ -768,11 +808,8 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 
 			$currency = $order->get_currency();
 
-			$pending_txn_id = $order->get_meta( '_payoneer_pending_refund_txn_id', true );
-			if ( empty( $pending_txn_id ) ) {
-				$pending_txn_id = wp_generate_uuid4();
-				$order->update_meta_data( '_payoneer_pending_refund_txn_id', $pending_txn_id );
-			}
+			$pending_txn_id = wp_generate_uuid4();
+			$order->update_meta_data( '_payoneer_pending_refund_txn_id', $pending_txn_id );
 
 			$payload = array(
 				'transactionId' => $pending_txn_id,
@@ -810,6 +847,24 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 				$note .= ' ' . sprintf( __( 'Reason: %s', 'payoneer-checkout' ), $reason );
 			}
 
+			if ( $this->last_refund_long_id ) {
+				$order->update_meta_data( '_payoneer_pending_refund_long_id', $this->last_refund_long_id );
+
+				$refund_ids = wc_get_orders(
+					array(
+						'type'    => 'shop_order_refund',
+						'parent'  => $order->get_id(),
+						'limit'   => 1,
+						'orderby' => 'ID',
+						'order'   => 'DESC',
+						'return'  => 'ids',
+					)
+				);
+				if ( $refund_ids ) {
+					$order->update_meta_data( '_payoneer_pending_refund_id', (int) $refund_ids[0] );
+				}
+			}
+
 			$order->add_order_note( $note );
 			$order->save();
 
@@ -825,6 +880,13 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 				$order->delete_meta_data( '_payoneer_pending_refund_txn_id' );
 				$order->delete_meta_data( '_payoneer_status_before_refund' );
 				$order->save();
+			} elseif ( $order && null !== $response ) {
+				$heading = sprintf(
+					/* translators: %s: refund amount */
+					__( 'Payoneer did not confirm the refund of %s. Refunds stay blocked until it does. Check the Payoneer portal: if the refund is not there, issue it from the portal.', 'payoneer-checkout' ),
+					wc_price( $amount, array( 'currency' => $order->get_currency() ) )
+				);
+				$order->add_order_note( self::build_payment_note( $heading, array( 'transactionId' => $order->get_meta( '_payoneer_pending_refund_txn_id', true ) ) ) );
 			}
 
 			return new \WP_Error( 'payoneer_refund_error', $e->getMessage() );
@@ -843,6 +905,9 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 			return;
 		}
 
+		$order     = wc_get_order( $order_id );
+		$confirmed = $this->last_refund_sync_success || ( '' !== $this->last_refund_long_id && $order && ! $order->get_meta( '_payoneer_pending_refund_long_id', true ) );
+
 		$refund = new \WC_Order_Refund( $refund_id );
 		if ( ! empty( $this->last_refund_txn_id ) ) {
 			$refund->update_meta_data( '_payoneer_refund_txn_id', $this->last_refund_txn_id );
@@ -850,19 +915,19 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 		if ( ! empty( $this->last_refund_long_id ) ) {
 			$refund->update_meta_data( '_payoneer_payout_id', $this->last_refund_long_id );
 		}
-		if ( ! $this->last_refund_sync_success ) {
+		if ( ! $confirmed ) {
 			$refund->update_meta_data( '_payoneer_awaiting_refund_confirmation', '1' );
 		}
 		$refund->save();
 
-		// Clear the pending refund data if the refund is already confirmed.
-		if ( $this->last_refund_sync_success ) {
-			$order = wc_get_order( $order_id );
-			if ( $order ) {
+		if ( $order ) {
+			$order->delete_meta_data( '_payoneer_pending_refund_long_id' );
+			$order->delete_meta_data( '_payoneer_pending_refund_id' );
+			if ( $confirmed ) {
 				$order->delete_meta_data( '_payoneer_pending_refund_txn_id' );
 				$order->delete_meta_data( '_payoneer_status_before_refund' );
-				$order->save();
 			}
+			$order->save();
 		}
 
 		$this->last_refund_txn_id       = '';
@@ -883,17 +948,29 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 			return false;
 		}
 
+		return ! self::has_refund_lock( $order );
+	}
+
+
+	/**
+	 * Whether the order has a refund lock.
+	 *
+	 * @param \WC_Order $order The order.
+	 *
+	 * @return bool
+	 */
+	private static function has_refund_lock( $order ) {
 		if ( $order->get_meta( '_payoneer_pending_refund_txn_id', true ) ) {
-			return false;
+			return true;
 		}
 
 		foreach ( $order->get_refunds() as $existing_refund ) {
 			if ( $existing_refund->get_meta( '_payoneer_awaiting_refund_confirmation', true ) ) {
-				return false;
+				return true;
 			}
 		}
 
-		return true;
+		return false;
 	}
 
 
@@ -933,7 +1010,7 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 
 		$long_id        = sanitize_text_field( $response['body']['identification']['longId'] ?? '' );
 		$transaction_id = sanitize_text_field( $response['body']['identification']['transactionId'] ?? '' );
-		$redirect_url   = esc_url( $response['body']['redirect']['url'] ?? '' );
+		$redirect_url   = esc_url_raw( $response['body']['redirect']['url'] ?? '' );
 		$expires_at     = isset( $response['body']['expiresAt'] ) ? (int) strtotime( $response['body']['expiresAt'] ) : ( time() + 30 * MINUTE_IN_SECONDS );
 
 		if ( empty( $redirect_url ) ) {
@@ -969,18 +1046,6 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 
 
 	/**
-	 * Process an embedded payment by updating the LIST with real order data.
-	 *
-	 * @param \WC_Order $order The WooCommerce order.
-	 *
-	 * @return array
-	 */
-	private function process_embedded_payment( $order ) {
-		return $this->process_network_embedded_payment( $order );
-	}
-
-
-	/**
 	 * Process an embedded payment on behalf of a network gateway.
 	 *
 	 * @param \WC_Order $order        The WooCommerce order.
@@ -996,6 +1061,25 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 		$order_long_id   = $order->get_meta( '_payoneer-long-id', true );
 		$session_long_id = Utils::get_session_key( 'list_long_id' );
 		$long_id         = ! empty( $session_long_id ) ? $session_long_id : $order_long_id;
+
+		$owner_id = (int) Utils::get_session_key( 'list_pending_order_id' );
+		$owner    = $owner_id && $owner_id !== $order->get_id() ? wc_get_order( $owner_id ) : null;
+		if ( $owner && ! empty( $session_long_id ) && $owner->get_meta( '_payoneer-long-id', true ) === $session_long_id ) {
+			$this->plugin->logger()->log(
+				sprintf( 'LIST %s belongs to order #%s; not binding order #%s to it.', $session_long_id, $owner->get_order_number(), $order->get_order_number() ),
+				'warning'
+			);
+			return $this->session_expired_failure( $this->plugin->reset_session() );
+		}
+
+		$mounted_long_id = Utils::request_long_id();
+		if ( '' !== $mounted_long_id && ! empty( $long_id ) && $mounted_long_id !== $long_id ) {
+			$this->plugin->logger()->log(
+				sprintf( 'Tab LIST %s is not LIST %s; not binding order #%s to it.', $mounted_long_id, $long_id, $order->get_order_number() ),
+				'warning'
+			);
+			return $this->session_expired_failure( $long_id );
+		}
 
 		if ( empty( $long_id ) ) {
 			$new_long_id = $this->plugin->reset_session();
@@ -1056,6 +1140,7 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 		}
 
 		Plugin::extract_applicable_networks( $response['body'], $order );
+		$order->update_meta_data( '_payoneer_list_config_hash', $this->plugin->get_list_config_hash() );
 
 		$session_expires_at = (int) Utils::get_session_key( 'list_expires_at' );
 		$this->save_payment_meta( $order, $long_id, $transaction_id, $security_token, $session_expires_at );
@@ -1191,7 +1276,7 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 			return;
 		}
 
-		if ( Plugin::instance()->is_hosted_integration() ) {
+		if ( Plugin::instance()->is_hosted_integration() || Utils::is_hosted_fallback_requested() ) {
 			return;
 		}
 
@@ -1296,7 +1381,7 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 			return false;
 		}
 
-		if ( ! $this->plugin->get_validated_credentials() ) {
+		if ( ! $this->plugin->get_validated_credentials() || $this->plugin->is_auth_rejected() ) {
 			return false;
 		}
 
@@ -1496,6 +1581,9 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 			return;
 		}
 
+		$this->persist_charge_long_id( $order, $incoming_long, true );
+		Plugin::persist_network_meta( $order, $data['network'] ?? '' );
+
 		if ( $order->has_status( 'failed' ) ) {
 			$this->plugin->logger()->log(
 				sprintf(
@@ -1506,12 +1594,23 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 			);
 		}
 
-		$this->persist_charge_long_id( $order, $incoming_long, true );
-		Plugin::persist_network_meta( $order, $data['network'] ?? '' );
-
 		$order->add_order_note(
 			self::build_payment_note( __( 'Payoneer payment complete.', 'payoneer-checkout' ), $data )
 		);
+
+		$charged_amount = $data['amount'] ?? null;
+
+		if ( is_numeric( $charged_amount ) && abs( (float) $charged_amount - (float) $order->get_total() ) >= 0.005 ) {
+			$order->add_order_note(
+				sprintf(
+					/* translators: 1: charged amount and currency, 2: order total and currency */
+					__( 'Payoneer charged %1$s but the order total is %2$s.', 'payoneer-checkout' ),
+					wc_format_decimal( $charged_amount, wc_get_price_decimals() ) . ' ' . sanitize_text_field( $data['currency'] ?? '' ),
+					wc_format_decimal( $order->get_total(), wc_get_price_decimals() ) . ' ' . $order->get_currency()
+				)
+			);
+		}
+
 		OrderHelper::clear_awaiting_webhook_flag( $order );
 		$order->payment_complete( $transaction_id );
 	}
@@ -1548,6 +1647,22 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 				/* translators: %s: refund amount */
 				__( 'Refunded %s confirmed.', 'payoneer-checkout' ),
 				wc_price( $amount, array( 'currency' => $currency ) )
+			);
+			$order->add_order_note( self::build_payment_note( $heading, $data ) );
+			$order->save();
+			return;
+		}
+
+		if ( '' !== $long_id && $order->get_meta( '_payoneer_pending_refund_long_id', true ) === $long_id && wc_get_order( (int) $order->get_meta( '_payoneer_pending_refund_id', true ) ) ) {
+			$order->delete_meta_data( '_payoneer_pending_refund_txn_id' );
+			$order->delete_meta_data( '_payoneer_pending_refund_long_id' );
+			$order->delete_meta_data( '_payoneer_pending_refund_id' );
+			$order->delete_meta_data( '_payoneer_status_before_refund' );
+
+			$heading = sprintf(
+				/* translators: %s: refund amount */
+				__( 'Refunded %s confirmed.', 'payoneer-checkout' ),
+				wc_price( (float) ( $data['amount'] ?? 0 ), array( 'currency' => $order->get_currency() ) )
 			);
 			$order->add_order_note( self::build_payment_note( $heading, $data ) );
 			$order->save();
@@ -1624,6 +1739,8 @@ final class WC_Payoneer_Gateway extends WC_Payment_Gateway_CC {
 		$new_refund->save();
 
 		$order->delete_meta_data( '_payoneer_pending_refund_txn_id' );
+		$order->delete_meta_data( '_payoneer_pending_refund_long_id' );
+		$order->delete_meta_data( '_payoneer_pending_refund_id' );
 		$order->delete_meta_data( '_payoneer_status_before_refund' );
 
 		$order->add_order_note(

@@ -179,6 +179,8 @@ const embeddedCheckout = {
   customerUpdateTimer: null,
   walletType: '',
   walletPayPromise: null,
+  resetRequest: null,
+  tabRefresh: false,
   /**
    * Initialize the embedded checkout.
    *
@@ -229,6 +231,7 @@ const embeddedCheckout = {
     if (this.checkout && this.checkout.state !== 'ERROR' && this._allContainersConnected() && longIdChanged) {
       this.checkout.updateLongId(longId);
       this.mountedLongId = longId;
+      this.syncLongIdField(longId);
       this.hasRetried = false;
       this.clearFallback();
       this._mountContainers(containers);
@@ -280,6 +283,7 @@ const embeddedCheckout = {
     }
     this._mountContainers(containers);
     this.mountedLongId = longId;
+    this.syncLongIdField(longId);
     this.hasRetried = false;
     this.clearFallback();
   },
@@ -364,6 +368,26 @@ const embeddedCheckout = {
     this.pendingRedirectUrl = '';
     this.walletPayPromise = this.payAndWait(dropInName);
     return this.walletPayPromise;
+  },
+  /**
+   * Refresh the classic checkout when the tab becomes visible.
+   */
+  refreshOnTabVisible() {
+    if (document.hidden || this.payResolve || this.chargeInProgress) {
+      return;
+    }
+    this.tabRefresh = true;
+    jQuery(document.body).trigger('update_checkout');
+  },
+  /**
+   * Settle the in-flight wallet attempt the server refused.
+   */
+  abortWalletAttempt() {
+    this.walletPayPromise = null;
+    this.resolvePayOutcome({
+      success: false,
+      cancelled: true
+    });
   },
   /**
    * Wrap dropIn.pay() in a Promise resolved by SDK event callbacks.
@@ -455,8 +479,12 @@ const embeddedCheckout = {
       return false;
     }
     this.chargeInProgress = true;
+    const attempt = this.payResolve;
     if (this.isWalletSelected() && !this.pendingRedirectUrl) {
-      const ready = await this.waitFor(() => !!this.pendingRedirectUrl, 20000);
+      const ready = await this.waitFor(() => !!this.pendingRedirectUrl || attempt !== this.payResolve, 20000);
+      if (attempt !== this.payResolve) {
+        return false;
+      }
       if (!ready) {
         this.resolvePayOutcome({
           success: false,
@@ -661,6 +689,25 @@ const embeddedCheckout = {
     }));
   },
   /**
+   * Mirror the mounted longId into the checkout form.
+   *
+   * @param {string} longId The mounted longId.
+   */
+  syncLongIdField(longId) {
+    const $form = jQuery('form.checkout, form#order_review').first();
+    if (!$form.length) {
+      return;
+    }
+    let $field = $form.find('input[name="payoneer_long_id"]');
+    if (!$field.length) {
+      $field = jQuery('<input>', {
+        type: 'hidden',
+        name: 'payoneer_long_id'
+      }).appendTo($form);
+    }
+    $field.val(longId);
+  },
+  /**
    * Remove the hosted-page fallback signal from the checkout form.
    */
   clearFallback() {
@@ -672,7 +719,20 @@ const embeddedCheckout = {
    *
    * @return {Promise<string>} The new longId, or empty string on failure.
    */
-  async resetSession() {
+  resetSession() {
+    if (!this.resetRequest) {
+      this.resetRequest = this.requestSessionReset().finally(() => {
+        this.resetRequest = null;
+      });
+    }
+    return this.resetRequest;
+  },
+  /**
+   * Request a new LIST session from the server.
+   *
+   * @return {Promise<string>} The new longId, or empty string on failure.
+   */
+  async requestSessionReset() {
     if (!this.ajaxUrl || !this.resetNonce) {
       return '';
     }
@@ -744,8 +804,17 @@ const embeddedCheckout = {
   bindEvents() {
     const self = this;
     jQuery(document.body).on('updated_checkout', () => {
+      const tabRefresh = self.tabRefresh;
+      self.tabRefresh = false;
+      if (tabRefresh && self._allContainersConnected()) {
+        return;
+      }
       self.forceRemount();
     });
+    jQuery(document.body).on('checkout_error', () => {
+      self.abortWalletAttempt();
+    });
+    document.addEventListener('visibilitychange', () => self.refreshOnTabVisible());
     jQuery(document.body).on('payment_method_selected', () => {
       self.walletType = '';
       self.updatePlaceOrderButton();
@@ -873,6 +942,25 @@ function hasCheckoutValidationErrors() {
   }
   return !!(0,external_wp_data_namespaceObject.select)(validationStore)?.hasValidationErrors();
 }
+
+/**
+ * Refetch the cart when the tab becomes visible so a stale LIST remounts.
+ */
+const useCartRefreshOnTabFocus = () => {
+  useEffect(() => {
+    const onVisible = () => {
+      const {
+        cartStore
+      } = window.wc?.wcBlocksData ?? {};
+      if (document.hidden || !cartStore || _embeddedCheckout.payResolve || _embeddedCheckout.chargeInProgress) {
+        return;
+      }
+      (0,external_wp_data_namespaceObject.dispatch)(cartStore).invalidateResolutionForStore();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, []);
+};
 const useSdkRefreshOnBillingChange = (billing, cartData) => {
   const country = billing?.billingAddress?.country || '';
   const state = billing?.billingAddress?.state || '';
@@ -891,6 +979,64 @@ const useSdkRefreshOnBillingChange = (billing, cartData) => {
     }
     _embeddedCheckout.forceRemount();
   }, [country, state, listHash]);
+};
+
+/**
+ * Get the cart session longId.
+ *
+ * @param {Object} cartData WC Blocks cart data (CartDataProps).
+ *
+ * @return {string} The longId.
+ */
+const getCartLongId = cartData => cartData?.extensions?.['payoneer-checkout']?.long_id || '';
+let lastCartLongId = '';
+
+/**
+ * Refresh the longId when the cart session changes.
+ *
+ * @param {Object}   cartData      WC Blocks cart data (CartDataProps).
+ * @param {Object}   billing       WC Blocks billing data (BillingDataProps).
+ * @param {Object}   containerRef  Ref to the drop-in mount container.
+ * @param {string}   mountedLongId The longId currently mounted.
+ * @param {Function} onChange      Called with the new longId.
+ */
+const useLongIdRefreshOnCartChange = (cartData, billing, containerRef, mountedLongId, onChange) => {
+  const cartLongId = getCartLongId(cartData);
+  const hasTotal = Number(billing?.cartTotal?.value || 0) > 0;
+  const isResetRequested = useRef(false);
+  useEffect(() => {
+    if (cartLongId) {
+      isResetRequested.current = false;
+    }
+    if (_embeddedCheckout.chargeInProgress || _embeddedCheckout.payResolve) {
+      return;
+    }
+    if (!cartLongId) {
+      if (!hasTotal || mountedLongId || isResetRequested.current) {
+        return;
+      }
+      isResetRequested.current = true;
+      _embeddedCheckout.ajaxUrl = _embeddedCheckout.ajaxUrl || getAjaxUrl();
+      _embeddedCheckout.resetNonce = _embeddedCheckout.resetNonce || getResetNonce();
+      _embeddedCheckout.resetSession().then(newLongId => {
+        if (newLongId) {
+          onChange(newLongId);
+        }
+      });
+      return;
+    }
+    if (cartLongId === lastCartLongId) {
+      return;
+    }
+    lastCartLongId = cartLongId;
+    if (cartLongId === mountedLongId) {
+      return;
+    }
+    if (containerRef.current) {
+      containerRef.current.dataset.longId = cartLongId;
+    }
+    onChange(cartLongId);
+  }, [cartLongId, hasTotal]); // eslint-disable-line react-hooks/exhaustive-deps
 };
 
 /**
@@ -929,7 +1075,12 @@ const payoneerCheckoutHandler = (onPaymentSetup, onCheckoutSuccess, onCheckoutFa
       };
     }
     return {
-      type: emitResponseSuccess
+      type: emitResponseSuccess,
+      meta: {
+        paymentMethodData: {
+          payoneer_long_id: _embeddedCheckout.mountedLongId // eslint-disable-line camelcase
+        }
+      }
     };
   });
   const unsubscribeCheckoutSuccess = onCheckoutSuccess(({
@@ -971,6 +1122,7 @@ const payoneerCheckoutHandler = (onPaymentSetup, onCheckoutSuccess, onCheckoutFa
   const unsubscribeCheckoutFail = onCheckoutFail(({
     processingResponse
   }) => {
+    _embeddedCheckout.abortWalletAttempt();
     const details = processingResponse?.paymentDetails || {};
     const newLongId = details.payoneer_long_id;
     if (newLongId && typeof _embeddedCheckout.onSessionReset === 'function') {
@@ -1056,20 +1208,26 @@ const EmbeddedContent = ({
   } = emitResponse || {};
   const [longId, setLongIdState] = useState(getLongId);
   const [isFallback, setIsFallback] = useState(false);
+  const updateLongId = newLongId => {
+    const resolvedId = newLongId || getLongId();
+    if (resolvedId) {
+      setLongId(resolvedId);
+      setLongIdState(resolvedId);
+    }
+    setIsFallback(false);
+  };
   useSdkRefreshOnBillingChange(billing, cartData);
+  useLongIdRefreshOnCartChange(cartData, billing, containerRef, getLongId(), updateLongId);
+  useCartRefreshOnTabFocus();
   useEffect(() => {
-    _embeddedCheckout.onSessionReset = newLongId => {
-      const resolvedId = newLongId || getLongId();
-      if (resolvedId) {
-        setLongId(resolvedId);
-        setLongIdState(resolvedId);
-      }
-      setIsFallback(false);
-    };
+    _embeddedCheckout.onSessionReset = updateLongId;
     return () => {
-      _embeddedCheckout.onSessionReset = null;
+      if (_embeddedCheckout.onSessionReset === updateLongId) {
+        _embeddedCheckout.onSessionReset = null;
+      }
     };
-  }, []);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
   useEffect(() => {
     if (!containerRef.current || !longId) {
       return;
@@ -1155,18 +1313,36 @@ const NetworkContent = ({
     noticeContexts
   } = emitResponse || {};
   const dropinName = networkSettings.dropin_name;
+  const [longId, setLongIdState] = useState(() => getLongId() || networkSettings.long_id);
+  const updateLongId = newLongId => {
+    if (newLongId) {
+      setLongId(newLongId);
+      setLongIdState(newLongId);
+    }
+  };
   useSdkRefreshOnBillingChange(billing, cartData);
+  useLongIdRefreshOnCartChange(cartData, billing, containerRef, longId, updateLongId);
+  useCartRefreshOnTabFocus();
   useEffect(() => {
-    if (!containerRef.current || !networkSettings.long_id) {
+    _embeddedCheckout.onSessionReset = updateLongId;
+    return () => {
+      if (_embeddedCheckout.onSessionReset === updateLongId) {
+        _embeddedCheckout.onSessionReset = null;
+      }
+    };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!containerRef.current || !longId) {
       return;
     }
-    containerRef.current.dataset.longId = networkSettings.long_id;
+    containerRef.current.dataset.longId = longId;
     containerRef.current.dataset.dropinName = dropinName;
     _embeddedCheckout.env = networkSettings.env || 'test';
     _embeddedCheckout.ajaxUrl = networkSettings.ajax_url || '';
     _embeddedCheckout.resetNonce = networkSettings.reset_nonce || '';
     _embeddedCheckout.mountWidget();
-  }, [networkSettings.long_id, dropinName]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [longId, dropinName]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!onPaymentSetup || !onCheckoutSuccess) {

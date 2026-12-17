@@ -39,7 +39,7 @@ final class PayoneerCheckoutBlocksSupport extends AbstractPaymentMethodType {
 
 
 	/**
-	 * Register a Store API cart extension exposing the current LIST payload hash.
+	 * Register the Store API cart extension.
 	 */
 	private function register_cart_extension() {
 		if ( ! function_exists( 'woocommerce_store_api_register_endpoint_data' ) ) {
@@ -53,12 +53,19 @@ final class PayoneerCheckoutBlocksSupport extends AbstractPaymentMethodType {
 				'data_callback'   => function () {
 					return array(
 						'list_hash' => strval( Utils::get_session_key( 'list_payload_hash' ) ),
+						'long_id'   => strval( Utils::get_session_key( 'list_long_id' ) ),
 					);
 				},
 				'schema_callback' => function () {
 					return array(
 						'list_hash' => array(
 							'description' => __( 'Hash of the current Payoneer LIST payload; changes when the LIST is updated server-side.', 'payoneer-checkout' ),
+							'type'        => 'string',
+							'context'     => array( 'view', 'edit' ),
+							'readonly'    => true,
+						),
+						'long_id'   => array(
+							'description' => __( 'LongId of the current Payoneer LIST session.', 'payoneer-checkout' ),
 							'type'        => 'string',
 							'context'     => array( 'view', 'edit' ),
 							'readonly'    => true,
@@ -139,9 +146,10 @@ final class PayoneerCheckoutBlocksSupport extends AbstractPaymentMethodType {
 	 * @return array
 	 */
 	public static function base_checkout_data() {
-		$plugin = Plugin::instance();
+		$plugin      = Plugin::instance();
+		$is_checkout = Utils::is_blocks_checkout_page() && ! Utils::get_current_order();
 
-		if ( Utils::is_blocks_checkout_page() ) {
+		if ( $is_checkout ) {
 			$plugin->recover_stuck_pending_order( false );
 		}
 
@@ -153,7 +161,7 @@ final class PayoneerCheckoutBlocksSupport extends AbstractPaymentMethodType {
 		);
 
 		if ( $plugin->is_embedded_integration() ) {
-			$data['long_id'] = Utils::is_blocks_checkout_page() ? WC_Payoneer_Gateway::get_list_id() : Utils::get_session_key( 'list_long_id' );
+			$data['long_id'] = $is_checkout ? WC_Payoneer_Gateway::get_list_id() : Utils::get_session_key( 'list_long_id' );
 		}
 
 		return $data;

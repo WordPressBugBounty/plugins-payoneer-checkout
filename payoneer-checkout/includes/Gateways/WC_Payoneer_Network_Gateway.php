@@ -144,7 +144,7 @@ class WC_Payoneer_Network_Gateway extends WC_Payment_Gateway {
 	public function is_available() {
 		$plugin = Plugin::instance();
 
-		if ( ! $plugin->is_enabled() || ! $plugin->get_validated_credentials() || $plugin->is_hosted_integration() ) {
+		if ( ! $plugin->is_enabled() || ! $plugin->get_validated_credentials() || $plugin->is_auth_rejected() || $plugin->is_hosted_integration() ) {
 			return false;
 		}
 
@@ -226,10 +226,14 @@ class WC_Payoneer_Network_Gateway extends WC_Payment_Gateway {
 			return array( 'result' => 'failure' );
 		}
 
+		if ( Utils::is_hosted_fallback_requested() ) {
+			return $gateway->process_payment( $order_id );
+		}
+
 		$order->set_payment_method( 'payoneer-' . strtolower( $this->network_code ) );
 		$order->save();
 
-		return $gateway->process_network_embedded_payment( $order, $this->network_code );
+		return $gateway->process_payment( $order_id, $this->network_code );
 	}
 
 

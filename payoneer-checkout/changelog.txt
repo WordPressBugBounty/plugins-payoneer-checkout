@@ -1,5 +1,11 @@
 == Changelog ==
 
+= [4.0.2] - 2026-12-17 =
+* Fixed:
+    * Various bug fixes and improvements.
+    * A charge whose amount differs from the order total now adds an order note.
+    * Order-pay reuses the order's payment session after a failed attempt.
+
 = [4.0.1] - 2026-11-16 =
 * Fixed:
     * Incompatibility with sequential order numbers.

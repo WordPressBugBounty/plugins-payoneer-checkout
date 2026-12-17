@@ -141,6 +141,8 @@
   });
   $liveModeCheckbox.on('change', syncUI);
   $validateBtn.on('click', function () {
+    clearTimeout(debounceTimer);
+    syncUI();
     const isLiveMode = $liveModeCheckbox.is(':checked');
     const codeField = isLiveMode ? 'merchant_code' : 'sandbox_merchant_code';
     const tokenField = isLiveMode ? 'merchant_token' : 'sandbox_merchant_token';

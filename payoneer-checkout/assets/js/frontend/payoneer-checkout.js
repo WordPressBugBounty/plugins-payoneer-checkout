@@ -74,6 +74,8 @@ const embeddedCheckout = {
   customerUpdateTimer: null,
   walletType: '',
   walletPayPromise: null,
+  resetRequest: null,
+  tabRefresh: false,
   /**
    * Initialize the embedded checkout.
    *
@@ -124,6 +126,7 @@ const embeddedCheckout = {
     if (this.checkout && this.checkout.state !== 'ERROR' && this._allContainersConnected() && longIdChanged) {
       this.checkout.updateLongId(longId);
       this.mountedLongId = longId;
+      this.syncLongIdField(longId);
       this.hasRetried = false;
       this.clearFallback();
       this._mountContainers(containers);
@@ -175,6 +178,7 @@ const embeddedCheckout = {
     }
     this._mountContainers(containers);
     this.mountedLongId = longId;
+    this.syncLongIdField(longId);
     this.hasRetried = false;
     this.clearFallback();
   },
@@ -259,6 +263,26 @@ const embeddedCheckout = {
     this.pendingRedirectUrl = '';
     this.walletPayPromise = this.payAndWait(dropInName);
     return this.walletPayPromise;
+  },
+  /**
+   * Refresh the classic checkout when the tab becomes visible.
+   */
+  refreshOnTabVisible() {
+    if (document.hidden || this.payResolve || this.chargeInProgress) {
+      return;
+    }
+    this.tabRefresh = true;
+    jQuery(document.body).trigger('update_checkout');
+  },
+  /**
+   * Settle the in-flight wallet attempt the server refused.
+   */
+  abortWalletAttempt() {
+    this.walletPayPromise = null;
+    this.resolvePayOutcome({
+      success: false,
+      cancelled: true
+    });
   },
   /**
    * Wrap dropIn.pay() in a Promise resolved by SDK event callbacks.
@@ -350,8 +374,12 @@ const embeddedCheckout = {
       return false;
     }
     this.chargeInProgress = true;
+    const attempt = this.payResolve;
     if (this.isWalletSelected() && !this.pendingRedirectUrl) {
-      const ready = await this.waitFor(() => !!this.pendingRedirectUrl, 20000);
+      const ready = await this.waitFor(() => !!this.pendingRedirectUrl || attempt !== this.payResolve, 20000);
+      if (attempt !== this.payResolve) {
+        return false;
+      }
       if (!ready) {
         this.resolvePayOutcome({
           success: false,
@@ -556,6 +584,25 @@ const embeddedCheckout = {
     }));
   },
   /**
+   * Mirror the mounted longId into the checkout form.
+   *
+   * @param {string} longId The mounted longId.
+   */
+  syncLongIdField(longId) {
+    const $form = jQuery('form.checkout, form#order_review').first();
+    if (!$form.length) {
+      return;
+    }
+    let $field = $form.find('input[name="payoneer_long_id"]');
+    if (!$field.length) {
+      $field = jQuery('<input>', {
+        type: 'hidden',
+        name: 'payoneer_long_id'
+      }).appendTo($form);
+    }
+    $field.val(longId);
+  },
+  /**
    * Remove the hosted-page fallback signal from the checkout form.
    */
   clearFallback() {
@@ -567,7 +614,20 @@ const embeddedCheckout = {
    *
    * @return {Promise<string>} The new longId, or empty string on failure.
    */
-  async resetSession() {
+  resetSession() {
+    if (!this.resetRequest) {
+      this.resetRequest = this.requestSessionReset().finally(() => {
+        this.resetRequest = null;
+      });
+    }
+    return this.resetRequest;
+  },
+  /**
+   * Request a new LIST session from the server.
+   *
+   * @return {Promise<string>} The new longId, or empty string on failure.
+   */
+  async requestSessionReset() {
     if (!this.ajaxUrl || !this.resetNonce) {
       return '';
     }
@@ -639,8 +699,17 @@ const embeddedCheckout = {
   bindEvents() {
     const self = this;
     jQuery(document.body).on('updated_checkout', () => {
+      const tabRefresh = self.tabRefresh;
+      self.tabRefresh = false;
+      if (tabRefresh && self._allContainersConnected()) {
+        return;
+      }
       self.forceRemount();
     });
+    jQuery(document.body).on('checkout_error', () => {
+      self.abortWalletAttempt();
+    });
+    document.addEventListener('visibilitychange', () => self.refreshOnTabVisible());
     jQuery(document.body).on('payment_method_selected', () => {
       self.walletType = '';
       self.updatePlaceOrderButton();

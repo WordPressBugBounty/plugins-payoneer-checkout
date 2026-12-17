@@ -267,9 +267,12 @@ final class Settings {
 	/**
 	 * Fetch networks from the API and cache them in the option.
 	 *
+	 * @param bool|null  $is_test  Whether to fetch test mode networks.
+	 * @param array|null $response Already-fetched networks response for the selected division.
+	 *
 	 * @return array
 	 */
-	public function fetch_networks( $is_test = null ) {
+	public function fetch_networks( $is_test = null, $response = null ) {
 		if ( null === $is_test ) {
 			$is_test = $this->plugin->is_test_mode();
 		}
@@ -281,7 +284,7 @@ final class Settings {
 			return array();
 		}
 
-		$response = $this->plugin->api()->get_networks( $division );
+		$response = $response ?? $this->plugin->api()->get_networks( $division );
 
 		if ( ! $response['success'] || empty( $response['body'] ) ) {
 			return array();
